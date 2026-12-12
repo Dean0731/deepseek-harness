@@ -1,0 +1,57 @@
+name: Mirror Sync
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror-sync
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout master
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: 强制镜像上游同分支（保留 .github）
+        run: |
+          set -e
+          BRANCH="master"
+          UPSTREAM="https://github.com/deepseek-ai/deepseek-harness.git"
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # 1. 备份自己的 .github
+          rm -rf /tmp/my_github
+          cp -r .github /tmp/my_github
+
+          # 2. 拉上游并硬对齐
+          git remote add upstream "$UPSTREAM"
+          git fetch --no-tags --depth=1 upstream "refs/heads/${BRANCH}:refs/remotes/upstream/${BRANCH}"
+          git checkout -B "$BRANCH" "upstream/$BRANCH"
+
+          # 3. 把 .github 塞回来
+          rm -rf .github
+          cp -r /tmp/my_github .github
+
+          # 4. 有变化才推
+          if ! git diff --quiet; then
+            git add .github
+            git commit -m "chore: keep .github [skip ci]"
+            git push origin "$BRANCH" --force
+            echo "✅ ${BRANCH} 已与上游同步"
+          else
+            echo "✅ 已是最新，无需推送"
+          fi

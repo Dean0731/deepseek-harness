@@ -5,10 +5,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { approvalEventFromWorkflowRun, reconcileDelegations } from './check-approval.mjs'
+import { approvalEventFromWorkflowRun, runApprovalCheck } from './check-approval.mjs'
 import { runApprovalCheck as runPilot } from './publish-approval.mjs'
 import {
-  APPROVAL_BOT, HEAD_SHA, PUBLISHER, STATUS_MARKER, accountUser, comment, delegationApi, pullRequestEvent,
+  ACTIONS_BOT, HEAD_SHA, PUBLISHER, STATUS_MARKER, accountUser, comment, delegationApi, pullRequestEvent,
 } from './review-fixtures.mjs'
 
 const policySource = readFileSync(new URL('approval-policy.json', import.meta.url), 'utf8')
@@ -36,6 +36,9 @@ function approvalApi({ comments = [], reviews = [], dismiss = async () => undefi
   const read = delegationApi({ comments, reviews })
   const calls = []
   const api = async (path, options = {}) => {
+    if (path.includes('/statuses/')) return {}
+    if (path.includes('/commits/') && path.includes('/check-runs?')) return { total_count: 0, check_runs: [] }
+    if (path.endsWith('/check-runs') && options.method === 'POST') return {}
     if (path.endsWith('/dismissals')) {
       calls.push(path)
       return dismiss(path, options)
@@ -46,17 +49,22 @@ function approvalApi({ comments = [], reviews = [], dismiss = async () => undefi
   return { api, calls }
 }
 
-// The called workflow receives the same issue_comment event after delegation reconciliation.
+// Records the writes each publisher makes against one shared review/comment state.
+// No review event is synthesized: the called pilot receives the same issue_comment event
+// that the reusable workflow passes to it after the legacy publisher completes.
+// The workflow token owns reads and status comments; the machine PAT owns identity and reviews.
 function statefulApprovalApis({ comments, reviews }) {
   const read = delegationApi({ comments, reviews })
   const pull = pullRequestEvent().pull_request
   const readCalls = []
-  const commentCalls = []
   const reviewCalls = []
   let nextCommentId = 100
   let nextReviewId = 200
   const api = async (path, options = {}) => {
     if (path === '/user') return { ...PUBLISHER }
+    if (path.includes('/statuses/')) return {}
+    if (path.includes('/commits/') && path.includes('/check-runs?')) return { total_count: 0, check_runs: [] }
+    if (path.endsWith('/check-runs') && options.method === 'POST') return {}
     if (path.endsWith('/pulls/42')) return pull
     if (path.endsWith('/pulls/42/reviews') && options.method === 'POST') {
       const review = {
@@ -79,17 +87,11 @@ function statefulApprovalApis({ comments, reviews }) {
     if (path.endsWith('/issues/42/comments') && options.method === 'POST') {
       const record = {
         id: nextCommentId++,
-        user: { ...APPROVAL_BOT },
+        user: { ...ACTIONS_BOT },
         body: options.body.body,
         created_at: '2026-11-20T00:00:00Z',
       }
       comments.push(record)
-      return record
-    }
-    if (path.includes('/issues/comments/') && options.method === 'PATCH') {
-      const id = Number(path.split('/').at(-1))
-      const record = comments.find(entry => entry.id === id)
-      record.body = options.body.body
       return record
     }
     if (path.includes('/issues/comments/') && options.method === 'DELETE') {
@@ -105,17 +107,9 @@ function statefulApprovalApis({ comments, reviews }) {
     const method = options.method ?? 'GET'
     readCalls.push({ path, method })
     assert.notEqual(path, '/user')
-    assert.ok(method === 'GET' || path === '/graphql')
     assert.ok(!path.endsWith('/dismissals'))
     assert.ok(!(path.endsWith('/pulls/42/reviews') && method === 'POST'))
     return api(path, options)
-  }
-  const commentApi = async (path, options = {}) => {
-    const method = options.method ?? 'GET'
-    commentCalls.push({ path, method })
-    if (path.endsWith('/issues/42/comments') && method === 'POST') return api(path, options)
-    if (path.includes('/issues/comments/') && (method === 'PATCH' || method === 'DELETE')) return api(path, options)
-    throw new Error(`unexpected comment API path ${method} ${path}`)
   }
   const reviewApi = async (path, options = {}) => {
     const method = options.method ?? 'GET'
@@ -125,7 +119,7 @@ function statefulApprovalApis({ comments, reviews }) {
     if (path.endsWith('/dismissals') && method === 'PUT') return api(path, options)
     throw new Error(`unexpected review API path ${path}`)
   }
-  return { api, readApi, commentApi, reviewApi, readCalls, commentCalls, reviewCalls }
+  return { api, readApi, reviewApi, readCalls, reviewCalls }
 }
 
 const delegationEvent = () => ({
@@ -146,13 +140,43 @@ test('records dismissed=true after a delegated review is dismissed', async t => 
       return reviews[0]
     },
   })
-  await reconcileDelegations({
+  await runApprovalCheck({
     event: delegationEvent(),
-    readApi: api,
-    writeApi: api,
+    policySource,
+    api,
+    runUrl: 'https://github.example/run/1',
+    getMergedCount: async () => 0,
+    getOwnership: async () => ({ totalLines: 0, reviewerLines: {} }),
     write: () => {},
   })
   assert.equal(calls.length, 1)
+  assert.equal(readFileSync(output, 'utf8'), 'dismissed=true\n')
+})
+
+test('records dismissed=true before a failed final status write', async t => {
+  const output = await outputFile(t)
+  const reviews = [review('turtle1999', 'APPROVED'), review('writer', 'APPROVED', 20)]
+  const { api: base } = approvalApi({
+    comments: [comment('turtle1999', '/delegate @writer')],
+    reviews,
+    dismiss: async () => {
+      reviews[0].state = 'DISMISSED'
+      return reviews[0]
+    },
+  })
+  const api = async (path, options = {}) => {
+    if (path.includes('/statuses/') && options.body?.state === 'success') throw new Error('status write failed')
+    return base(path, options)
+  }
+  await assert.rejects(runApprovalCheck({
+    event: delegationEvent(),
+    policySource,
+    api,
+    runUrl: 'https://github.example/run/1',
+    getMergedCount: async () => 0,
+    getOwnership: async () => ({ totalLines: 0, reviewerLines: {} }),
+    write: () => {},
+  }), /status write failed/u)
   assert.equal(readFileSync(output, 'utf8'), 'dismissed=true\n')
 })
 
@@ -171,10 +195,13 @@ test('records dismissed=true when the delegated review request fails after dismi
     if (path.endsWith('/requested_reviewers') && options.method === 'POST') throw new Error('review request rejected')
     return base(path, options)
   }
-  await reconcileDelegations({
+  await runApprovalCheck({
     event: delegationEvent(),
-    readApi: api,
-    writeApi: api,
+    policySource,
+    api,
+    runUrl: 'https://github.example/run/1',
+    getMergedCount: async () => 0,
+    getOwnership: async () => ({ totalLines: 0, reviewerLines: {} }),
     write: () => {},
   })
   assert.equal(readFileSync(output, 'utf8'), 'dismissed=true\n')
@@ -199,10 +226,13 @@ test('records dismissed=true when the re-evaluation after dismissal fails', asyn
     }
     return base(path, options)
   }
-  await assert.rejects(reconcileDelegations({
+  await assert.rejects(runApprovalCheck({
     event: delegationEvent(),
-    readApi: api,
-    writeApi: api,
+    policySource,
+    api,
+    runUrl: 'https://github.example/run/1',
+    getMergedCount: async () => 0,
+    getOwnership: async () => ({ totalLines: 0, reviewerLines: {} }),
     write: () => {},
   }), /re-evaluation failed/u)
   assert.equal(reviewLists, 2)
@@ -225,17 +255,20 @@ test('records dismissed=true once when a later delegated dismissal fails', async
       return target
     },
   })
-  await assert.rejects(reconcileDelegations({
+  await assert.rejects(runApprovalCheck({
     event: delegationEvent(),
-    readApi: api,
-    writeApi: api,
+    policySource,
+    api,
+    runUrl: 'https://github.example/run/1',
+    getMergedCount: async () => 0,
+    getOwnership: async () => ({ totalLines: 0, reviewerLines: {} }),
     write: () => {},
   }), /second dismissal failed/u)
   assert.deepEqual(dismissed, [10, 11])
   assert.equal(readFileSync(output, 'utf8'), 'dismissed=true\n')
 })
 
-test('the machine approves after reconciliation dismisses a delegated change request', async t => {
+test('standalone pending, legacy dismissal, called pilot approval in one stateful trajectory', async t => {
   const output = await outputFile(t)
   const comments = [comment('turtle1999', '/delegate @writer')]
   const reviews = [
@@ -243,14 +276,15 @@ test('the machine approves after reconciliation dismisses a delegated change req
     { user: accountUser('writer'), state: 'APPROVED', submitted_at: '2026-09-14T00:00:00Z', id: 20 },
   ]
   const stateful = statefulApprovalApis({ comments, reviews })
-  const { readApi, commentApi, reviewApi, readCalls, commentCalls, reviewCalls } = stateful
+  const { readApi, reviewApi, readCalls, reviewCalls } = stateful
   const event = delegationEvent()
   const options = {
     event,
     policySource,
+    api: stateful.api,
     readApi,
-    commentApi,
     reviewApi,
+    runUrl: 'https://github.example/run/1',
     getMergedCount: async () => 0,
     getOwnership: async () => ({ totalLines: 0, reviewerLines: {} }),
     write: () => {},
@@ -260,13 +294,15 @@ test('the machine approves after reconciliation dismisses a delegated change req
   assert.equal(standalone.state, 'pending')
   assert.deepEqual(standalone.blockers, ['turtle1999'])
   assert.equal(comments.length, 2)
-  assert.equal(comments[1].user.id, APPROVAL_BOT.id)
-  assert.equal(comments[1].user.login, APPROVAL_BOT.login)
+  assert.equal(comments[1].user.id, ACTIONS_BOT.id)
+  assert.equal(comments[1].user.login, ACTIONS_BOT.login)
   assert.equal(comments[1].body.split('\n', 1)[0], STATUS_MARKER)
   assert.match(comments[1].body, /Blocking change requests/u)
   assert.equal(reviews.filter(entry => entry.user.id === PUBLISHER.id && entry.state === 'APPROVED').length, 0)
 
-  await reconcileDelegations({ event, readApi, writeApi: stateful.api, write: options.write })
+  const legacy = await runApprovalCheck({ ...options, checkApi: stateful.api, checkAppSlug: 'github-actions' })
+  assert.equal(legacy.state, 'success')
+  assert.deepEqual(legacy.blockers, [])
   assert.equal(reviews.find(entry => entry.id === 10).state, 'DISMISSED')
   assert.equal(readFileSync(output, 'utf8'), 'dismissed=true\n')
   assert.equal(comments.length, 2)
@@ -279,16 +315,11 @@ test('the machine approves after reconciliation dismisses a delegated change req
   assert.equal(approvals.length, 1)
   assert.equal(approvals[0].commit_id, HEAD_SHA)
 
-  // The read token never identifies the machine user or writes a review; the approval App token
-  // only changes the status comment; the PAT never reads the repository or maintains the comment.
+  // The workflow token never identifies the machine user or writes a review; the PAT never touches
+  // repository reads or the status comment.
   assert.ok(readCalls.every(call => call.path !== '/user'))
-  assert.ok(readCalls.every(call => call.method === 'GET' || call.path === '/graphql'))
   assert.ok(readCalls.every(call => !call.path.endsWith('/dismissals')))
   assert.ok(readCalls.every(call => !(call.path.endsWith('/pulls/42/reviews') && call.method === 'POST')))
-  assert.ok(commentCalls.every(call => (call.method === 'POST' && call.path.endsWith('/issues/42/comments'))
-    || ((call.method === 'PATCH' || call.method === 'DELETE') && call.path.includes('/issues/comments/'))))
-  assert.ok(commentCalls.some(call => call.method === 'POST' && call.path.endsWith('/issues/42/comments')))
-  assert.ok(commentCalls.some(call => call.method === 'DELETE' && call.path.includes('/issues/comments/')))
   assert.ok(reviewCalls.every(call => call.path === '/user'
     || (call.path.endsWith('/pulls/42/reviews') && call.method === 'POST')
     || (call.path.endsWith('/dismissals') && call.method === 'PUT')))
@@ -299,10 +330,13 @@ test('the machine approves after reconciliation dismisses a delegated change req
 test('does not record dismissed=true without a delegated dismissal', async t => {
   const output = await outputFile(t)
   const { api, calls } = approvalApi({ reviews: [review('writer', 'APPROVED', 20), review('other', 'APPROVED', 21)] })
-  await reconcileDelegations({
+  await runApprovalCheck({
     event: delegationEvent(),
-    readApi: api,
-    writeApi: api,
+    policySource,
+    api,
+    runUrl: 'https://github.example/run/1',
+    getMergedCount: async () => 0,
+    getOwnership: async () => ({ totalLines: 0, reviewerLines: {} }),
     write: () => {},
   })
   assert.deepEqual(calls, [])
@@ -318,10 +352,13 @@ test('does not record dismissed=true when the dismissal fails', async t => {
       throw new Error('dismissal denied')
     },
   })
-  await assert.rejects(reconcileDelegations({
+  await assert.rejects(runApprovalCheck({
     event: delegationEvent(),
-    readApi: api,
-    writeApi: api,
+    policySource,
+    api,
+    runUrl: 'https://github.example/run/1',
+    getMergedCount: async () => 0,
+    getOwnership: async () => ({ totalLines: 0, reviewerLines: {} }),
     write: () => {},
   }), /dismissal denied/u)
   assert.equal(existsSync(output), false)
@@ -333,17 +370,20 @@ test('does not dismiss a machine-authored delegation command or review', async t
     comments: [comment('deepseek-ai-harness', '/delegate @writer')],
     reviews: [review('deepseek-ai-harness', 'APPROVED')],
   })
-  await reconcileDelegations({
+  await runApprovalCheck({
     event: delegationEvent(),
-    readApi: api,
-    writeApi: api,
+    policySource,
+    api,
+    runUrl: 'https://github.example/run/1',
+    getMergedCount: async () => 0,
+    getOwnership: async () => ({ totalLines: 0, reviewerLines: {} }),
     write: () => {},
   })
   assert.deepEqual(calls, [])
   assert.equal(existsSync(output), false)
 })
 
-test('rejects the delegation workflow run as a review-event handoff', async () => {
+test('rejects the legacy publisher run as a review-event handoff', async () => {
   await assert.rejects(approvalEventFromWorkflowRun({
     event: {
       repository: { full_name: 'deepseek-harness/deepseek-harness' },
@@ -357,7 +397,7 @@ test('rejects the delegation workflow run as a review-event handoff', async () =
       },
     },
     api: async () => {
-      throw new Error('the delegation workflow run must not reach the pull-request API')
+      throw new Error('the legacy run must not reach the pull-request API')
     },
   }), /no successful weighted approval review workflow run/u)
 })
